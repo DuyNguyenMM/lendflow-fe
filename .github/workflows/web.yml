@@ -1,0 +1,194 @@
+# Check the four web applications, build them, and put them on Cloudflare Pages.
+#
+# There is no Dockerfile here and there should not be: Vite produces static files and Pages
+# serves static files. The only thing that has to be decided at build time is where the
+# applications send their requests, because Vite writes that into the bundle. It is the tunnel
+# hostname, which is fixed, so an EC2 box created and destroyed every session never changes it.
+
+name: web
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Which applications this change needs. packages/ui is imported by all four, so touching it
+  # rebuilds everything; touching one application rebuilds only it.
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.pick.outputs.apps }}
+      any: ${{ steps.pick.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: pick
+        name: Work out which applications changed
+        run: |
+          set -euo pipefail
+          ALL='["customer-web","banker-web","loan-ops-web","lab-web"]'
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "apps=$ALL" >> "$GITHUB_OUTPUT"; echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "run by hand: building all four"; exit 0
+          fi
+
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "apps=$ALL" >> "$GITHUB_OUTPUT"; echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "no usable base commit: building all four"; exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BASE" "${{ github.sha }}")
+          echo "$CHANGED" | sed 's/^/  /'
+
+          if echo "$CHANGED" | grep -qE '^(packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.base\.json|test-data/|\.github/workflows/web\.yml)'; then
+            echo "apps=$ALL" >> "$GITHUB_OUTPUT"; echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "a shared path changed: building all four"; exit 0
+          fi
+
+          PICKED=()
+          for a in customer-web banker-web loan-ops-web lab-web; do
+            if echo "$CHANGED" | grep -q "^apps/$a/"; then PICKED+=("\"$a\""); fi
+          done
+          if [ ${#PICKED[@]} -eq 0 ]; then
+            echo "apps=[]" >> "$GITHUB_OUTPUT"; echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "nothing that reaches a bundle changed"
+          else
+            printf -v JOINED '%s,' "${PICKED[@]}"
+            echo "apps=[${JOINED%,}]" >> "$GITHUB_OUTPUT"; echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "building: ${JOINED%,}"
+          fi
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Types
+        run: pnpm -r typecheck
+
+      # The same sample files live in lendflow-services. Editing them on one side only is the
+      # drift this catches; see test-data/check.sh.
+      - name: The shared sample files have not drifted
+        run: bash test-data/check.sh
+
+  build:
+    needs: [scope, check]
+    if: needs.scope.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.scope.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Vite writes this into the bundle, so it is a build-time decision, not a runtime one. It
+      # points at the Cloudflare Tunnel hostname rather than at the box, because the box is
+      # created and destroyed every session and its address changes with it.
+      # These are the names the applications actually read; see each app's .env.example.
+      # Note what is NOT here: the API's address. The applications call /api on their own origin
+      # and Vite's dev server proxies it. On Pages there is no dev server, so functions/api/
+      # forwards /api to the tunnel at the edge instead — same origin, so no CORS and no change
+      # to how the token is sent.
+      - name: Build
+        env:
+          VITE_API_MOCK: 'off'
+          VITE_AUTH_MODE: keycloak
+          VITE_KEYCLOAK_URL: ${{ vars.KEYCLOAK_URL }}
+          VITE_KEYCLOAK_REALM: ${{ vars.KEYCLOAK_REALM }}
+          VITE_KEYCLOAK_CLIENT_ID: lendflow-${{ matrix.app }}
+          VITE_MAILPIT_URL: ${{ vars.MAILPIT_URL }}
+          VITE_LAB_URL: ${{ vars.LAB_URL }}
+          VITE_LAB_CLIENT_ID: lendflow-lab-web
+          VITE_BANKER_URL: ${{ vars.BANKER_WEB_URL }}
+        run: pnpm --filter "@lendflow/${{ matrix.app }}" build
+
+      # Pages runs _worker.js in front of everything it serves, so the forwarder goes into the
+      # bundle directory itself. edge/api-forwarder.js is the source; this copies it in.
+      - name: Put the /api forwarder in front of the bundle
+        run: |
+          cp edge/api-forwarder.js "apps/${{ matrix.app }}/dist/_worker.js"
+          echo "forwarder in place:"
+          ls -l "apps/${{ matrix.app }}/dist/_worker.js"
+
+      - name: Publish to Cloudflare Pages
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: >-
+            pages deploy apps/${{ matrix.app }}/dist
+            --project-name=lendflow-${{ matrix.app }}
+            --branch=main
+            --commit-hash=${{ github.sha }}
+
+      - name: Keep the bundle on a pull request, so it can be looked at
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-dist
+          path: apps/${{ matrix.app }}/dist
+          retention-days: 7
+
+  # The end-to-end suite drives a real browser against a real stack, so it cannot run on a push:
+  # the services live in the other repository and the box they run on is not always up. It runs
+  # when somebody asks, against whatever the tunnel is pointing at.
+  e2e:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm --filter @lendflow/e2e exec playwright install --with-deps chromium
+
+      - name: Run against the deployed system
+        env:
+          E2E_BASE_URL: ${{ vars.CUSTOMER_WEB_URL }}
+          E2E_CUSTOMER_API: ${{ vars.CUSTOMER_API_URL }}
+        run: pnpm test:e2e
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: e2e/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
