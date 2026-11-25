@@ -1,0 +1,21 @@
+{
+  "name": "lendflow",
+  "private": true,
+  "version": "0.1.0",
+  "description": "LendFlow \u2014 a digital lending ecosystem built as a system under test.",
+  "scripts": {
+    "dev": "pnpm --parallel --filter \"./apps/*\" dev",
+    "dev:customer": "pnpm --filter @lendflow/customer-web dev",
+    "build": "pnpm -r --filter \"./apps/*\" build",
+    "typecheck": "pnpm -r typecheck",
+    "test:e2e": "pnpm --filter @lendflow/e2e test",
+    "dev:banker": "pnpm --filter @lendflow/banker-web dev",
+    "dev:ops": "pnpm --filter @lendflow/loan-ops-web dev",
+    "dev:lab": "pnpm --filter @lendflow/lab-web dev"
+  },
+  "engines": {
+    "node": ">=20.11",
+    "pnpm": ">=10"
+  },
+  "packageManager": "pnpm@10.34.9"
+}
