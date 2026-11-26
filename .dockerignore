@@ -1,0 +1,10 @@
+# Everything the build does not need, so the context stays small and a stale local
+# install can never leak into the image.
+node_modules
+**/node_modules
+**/dist
+**/.vite
+**/playwright-report
+**/test-results
+.git
+.github

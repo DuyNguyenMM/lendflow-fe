@@ -1,10 +1,14 @@
 /**
- * Forwards /api to the services, and serves everything else from the bundle.
+ * Forwards the API prefixes to the services, and serves everything else from the bundle.
  *
- * The applications ask for /api on their own origin — `fetch('/api/auth/register')` — and the
- * Vite dev server proxies that to the Java service. Cloudflare Pages has no dev server, so
- * without something in front of the bundle those requests would hit Pages and come back 404.
- * This is that something.
+ * The applications ask on their own origin — `fetch('/api/auth/register')` — and the Vite dev
+ * server proxies that to the Java service. Cloudflare Pages has no dev server, so without
+ * something in front of the bundle those requests would hit Pages and come back 404. This is
+ * that something.
+ *
+ * Two prefixes, because the applications use two: the three customer-facing applications call
+ * /api, and lab-web calls /lab and nothing else. Each app's vite.config.ts proxies the same
+ * prefixes, and so does the nginx configuration in the Dockerfile; all three have to agree.
  *
  * It is deliberately not a backend for frontends. It aggregates nothing, decides nothing and
  * holds no session: it rewrites the host and passes the request through, headers and body
@@ -19,11 +23,15 @@
  * while the tunnel hostname does not.
  */
 
+/** Kept beside the nginx configuration in the Dockerfile and each app's vite.config.ts. */
+const FORWARDED = ['/api/', '/lab/'];
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (!url.pathname.startsWith('/api/')) {
+    const forApi = FORWARDED.some((prefix) => url.pathname.startsWith(prefix));
+    if (!forApi) {
       // Everything else is the built application. ASSETS already understands single-page
       // routing, so a deep link such as /app/loans/apply resolves to index.html.
       return env.ASSETS.fetch(request);
@@ -31,7 +39,7 @@ export default {
 
     if (!env.API_ORIGIN) {
       return new Response(
-        'API_ORIGIN is not set on this Pages project, so /api goes nowhere.',
+        `API_ORIGIN is not set on this Pages project, so ${url.pathname} goes nowhere.`,
         { status: 503, headers: { 'content-type': 'text/plain; charset=utf-8' } },
       );
     }

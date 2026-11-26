@@ -11,11 +11,15 @@
     "test:e2e": "pnpm --filter @lendflow/e2e test",
     "dev:banker": "pnpm --filter @lendflow/banker-web dev",
     "dev:ops": "pnpm --filter @lendflow/loan-ops-web dev",
-    "dev:lab": "pnpm --filter @lendflow/lab-web dev"
+    "dev:lab": "pnpm --filter @lendflow/lab-web dev",
+    "check:edge": "bash edge/check.sh"
   },
   "engines": {
     "node": ">=20.11",
     "pnpm": ">=10"
   },
-  "packageManager": "pnpm@10.34.9"
+  "packageManager": "pnpm@10.34.9",
+  "devDependencies": {
+    "wrangler": "3.114.14"
+  }
 }

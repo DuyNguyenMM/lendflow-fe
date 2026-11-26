@@ -1,11 +1,19 @@
-# Check the four web applications, build them, and put them on Cloudflare Pages.
+# Check the four web applications, build them, put them on Cloudflare Pages, and publish an
+# image of each.
 #
-# There is no Dockerfile here and there should not be: Vite produces static files and Pages
-# serves static files. The only thing that has to be decided at build time is where the
-# applications send their requests, because Vite writes that into the bundle. It is the tunnel
-# hostname, which is fixed, so an EC2 box created and destroyed every session never changes it.
+# Pages is where these normally go and Pages needs no image: Vite produces static files and Pages
+# serves static files. The images exist for the two cases Pages does not cover — running the whole
+# system on one box, and the end-to-end suite, which wants the built bundle rather than the dev
+# server. See the Dockerfile.
+#
+# The one thing that has to be decided at build time is where the applications send their
+# requests, because Vite writes that into the bundle. It is the tunnel hostname, which is fixed,
+# so an EC2 box created and destroyed every session never changes it.
 
 name: web
+
+env:
+  REGISTRY: ghcr.io
 
 on:
   push:
@@ -49,7 +57,7 @@ jobs:
           CHANGED=$(git diff --name-only "$BASE" "${{ github.sha }}")
           echo "$CHANGED" | sed 's/^/  /'
 
-          if echo "$CHANGED" | grep -qE '^(packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.base\.json|test-data/|\.github/workflows/web\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.base\.json|test-data/|edge/|Dockerfile|\.dockerignore|\.github/workflows/web\.yml)'; then
             echo "apps=$ALL" >> "$GITHUB_OUTPUT"; echo "any=true" >> "$GITHUB_OUTPUT"
             echo "a shared path changed: building all four"; exit 0
           fi
@@ -138,6 +146,14 @@ jobs:
           echo "forwarder in place:"
           ls -l "apps/${{ matrix.app }}/dist/_worker.js"
 
+      # The forwarder is the one piece of the deploy that runs code rather than serving files,
+      # and the bundle above is the one it will run in front of. edge/check.sh starts it in
+      # workerd through wrangler and asserts the paths that need no backend: a file is served, a
+      # deep link resolves to the application, and /api with no API_ORIGIN says so instead of
+      # handing the application an HTML page where it expected JSON.
+      - name: Prove the forwarder in the runtime Pages uses
+        run: bash edge/check.sh "${{ matrix.app }}"
+
       - name: Publish to Cloudflare Pages
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: cloudflare/wrangler-action@v3
@@ -157,6 +173,97 @@ jobs:
           name: ${{ matrix.app }}-dist
           path: apps/${{ matrix.app }}/dist
           retention-days: 7
+
+  # An image per application, for the two places Pages does not reach: the box the services run
+  # on, and the end-to-end suite. nginx serves the bundle and forwards /api, which is the same job
+  # the dev server's proxy and the Pages forwarder do, so the application cannot tell them apart.
+  image:
+    needs: [scope, check]
+    if: needs.scope.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.scope.outputs.apps) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        id: build
+        run: |
+          set -euo pipefail
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          docker buildx build \
+            --build-arg "APP=${{ matrix.app }}" \
+            --build-arg "GIT_SHA=${{ github.sha }}" \
+            --build-arg "BUILD_TIME=$BUILD_TIME" \
+            --build-arg "VITE_KEYCLOAK_URL=${{ vars.KEYCLOAK_URL }}" \
+            --build-arg "VITE_KEYCLOAK_REALM=${{ vars.KEYCLOAK_REALM }}" \
+            --build-arg "VITE_MAILPIT_URL=${{ vars.MAILPIT_URL }}" \
+            --build-arg "VITE_LAB_URL=${{ vars.LAB_URL }}" \
+            --build-arg "VITE_BANKER_URL=${{ vars.BANKER_WEB_URL }}" \
+            --cache-from "type=gha,scope=web-${{ matrix.app }}" \
+            --cache-to "type=gha,scope=web-${{ matrix.app }},mode=max" \
+            --tag "lendflow-${{ matrix.app }}:ci" \
+            --load .
+          docker images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' \
+            | grep "^lendflow-${{ matrix.app }}:ci" || true
+
+      # Does the image work? The services are in the other repository and are not running here,
+      # so what can be proved is everything up to the hop: the container becomes healthy, the
+      # bundle is served, a deep link resolves to the application, and /api reaches nginx's proxy
+      # rather than falling through to index.html. API_ORIGIN deliberately points at nothing, so
+      # a 502 from nginx is the proof that the location block is wired; a 200 of HTML would mean
+      # it is not.
+      - name: Prove it starts and serves
+        run: |
+          set -euo pipefail
+          docker run -d --name web -p 8080:8080 \
+            -e API_ORIGIN=http://127.0.0.1:59999 "lendflow-${{ matrix.app }}:ci"
+          for _ in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' web)" = healthy ] && break
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' web)" = healthy
+
+          code() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080$1"; }
+          test "$(code /)" = 200
+          test "$(code /app/requests)" = 200
+          curl -s http://127.0.0.1:8080/app/requests | grep -q '<!doctype html>'
+          test "$(code /healthz)" = 200
+          # Both forwarded prefixes. lab-web calls /lab and nothing else, so checking /api alone
+          # would pass on an image in which lab-web cannot load a single screen.
+          test "$(code /api/me)" = 502
+          test "$(code /lab/state)" = 502
+          echo "serves the bundle, falls back to index.html, and /api and /lab go to the proxy"
+
+      - name: Say what went wrong
+        if: failure()
+        run: docker logs web --tail 120 || true
+
+      - name: Publish
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login "$REGISTRY" \
+            -u "${{ github.actor }}" --password-stdin
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          NAME="$REGISTRY/$OWNER/lendflow-${{ matrix.app }}"
+          # The image pushed is the image proved: tagged, never rebuilt.
+          docker tag "lendflow-${{ matrix.app }}:ci" "$NAME:${{ github.sha }}"
+          docker tag "lendflow-${{ matrix.app }}:ci" "$NAME:latest"
+          docker push "$NAME:${{ github.sha }}"
+          docker push "$NAME:latest"
+          echo "published lendflow-${{ matrix.app }}"
+
+      - name: Stop it
+        if: always()
+        run: docker rm -f web || true
 
   # The end-to-end suite drives a real browser against a real stack, so it cannot run on a push:
   # the services live in the other repository and the box they run on is not always up. It runs

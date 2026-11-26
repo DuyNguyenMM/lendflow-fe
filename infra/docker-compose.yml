@@ -1,0 +1,66 @@
+# The four applications as containers, for running the whole system on one box.
+#
+# Cloudflare Pages is the normal home for these and needs none of this. This file is for the case
+# where the applications sit beside the services instead: one box, no Cloudflare, nothing to
+# configure at the edge.
+#
+# The services live in the other repository and are started from their own compose file, which
+# creates the network named below. Start them first, then:
+#
+#   docker compose -f infra/docker-compose.yml up -d --build
+#
+# Each application reaches exactly one service, the same one its dev proxy points at.
+
+name: lendflow-web
+
+services:
+  customer-web:
+    build: &build
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        APP: customer-web
+    environment:
+      API_ORIGIN: http://customer-api:8101
+    ports: ["5101:8080"]
+    restart: unless-stopped
+
+  banker-web:
+    build:
+      <<: *build
+      args:
+        APP: banker-web
+    environment:
+      API_ORIGIN: http://banker-api:8102
+    ports: ["5102:8080"]
+    restart: unless-stopped
+
+  loan-ops-web:
+    build:
+      <<: *build
+      args:
+        APP: loan-ops-web
+    environment:
+      API_ORIGIN: http://loan-api:8103
+    ports: ["5103:8080"]
+    restart: unless-stopped
+
+  # lab-web calls /lab rather than /api, which the image forwards as well.
+  lab-web:
+    build:
+      <<: *build
+      args:
+        APP: lab-web
+    environment:
+      API_ORIGIN: http://lab-api:8100
+    ports: ["5104:8080"]
+    restart: unless-stopped
+
+# Created by the services repository's own compose file. The applications join it so they can
+# reach the services by name; `external: true` means this file will not create it, so starting
+# the applications without the services fails here and says why, rather than silently coming up
+# with nothing behind them.
+networks:
+  default:
+    name: lendflow_default
+    external: true
