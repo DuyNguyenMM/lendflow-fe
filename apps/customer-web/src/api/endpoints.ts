@@ -101,6 +101,13 @@ export const qk = {
  *    seconds, since that takes as long as it takes.
  * 3. Nothing is pending: stop. An idle screen asks nothing at all and refetches when the window
  *    comes back into focus.
+ *
+ * `useMe` below is the one exception, and deliberately so: it keeps asking at a steady interval
+ * even when nothing is pending. The three rules above are about waiting for one known thing to
+ * finish, and `me` is not that. It carries `unreadNotifications` and `businessDate`, which the
+ * header shows on every screen and which change without the customer doing anything — a banker
+ * decides, or the Lab moves the date. Stopping the poll would leave the badge and the date
+ * stale on an idle screen, which is the one place anybody would notice.
  */
 const SYNCING_MS = 1000;
 const WAITING_FOR_A_PERSON_MS = 4000;
