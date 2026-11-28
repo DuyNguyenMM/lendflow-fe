@@ -29,9 +29,10 @@ pnpm dev:customer     # or dev:banker, dev:ops, dev:lab; pnpm dev runs all four
 
 The customer application can run **with no back end at all**: MSW intercepts every call and a
 simulated bank answers, including the banker and the loan service. That is `pnpm dev:customer`
-with `VITE_API_MODE=mock`, and it is the fastest way to work on a screen.
+with `VITE_API_MOCK=on`, and it is the fastest way to work on a screen.
 
-Against the real services, start the stack from **lendflow-services**:
+Against the real services, start the stack from the **lendflow-services** clone — the line below
+assumes it sits beside this one:
 
 ```bash
 cd ../lendflow-services/infra && docker compose up -d
