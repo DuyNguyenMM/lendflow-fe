@@ -117,6 +117,41 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # An unset repository variable does not arrive as "undefined", it arrives as "". Vite inlines
+      # the empty string, so `import.meta.env.VITE_KEYCLOAK_URL ?? 'http://localhost:8080'` keeps
+      # the empty string — ?? only answers to null and undefined — and the bundle ships with
+      # authority:"/realms/", pointed at the Pages site itself. Everything builds, everything
+      # deploys, and sign-in fails on a URL nobody will recognise. So: stop here instead.
+      - name: The variables that go into the bundle are set
+        env:
+          KEYCLOAK_URL: ${{ vars.KEYCLOAK_URL }}
+          KEYCLOAK_REALM: ${{ vars.KEYCLOAK_REALM }}
+          MAILPIT_URL: ${{ vars.MAILPIT_URL }}
+          LAB_URL: ${{ vars.LAB_URL }}
+          BANKER_WEB_URL: ${{ vars.BANKER_WEB_URL }}
+        run: |
+          set -uo pipefail
+          # Every application signs in through Keycloak. Only the customer application links to
+          # the others, so the rest are required for it alone.
+          NEEDED="KEYCLOAK_URL KEYCLOAK_REALM"
+          if [ "${{ matrix.app }}" = "customer-web" ]; then
+            NEEDED="$NEEDED MAILPIT_URL LAB_URL BANKER_WEB_URL"
+          fi
+          missing=""
+          for v in $NEEDED; do
+            eval "value=\${$v}"
+            if [ -z "$value" ]; then missing="$missing $v"; else echo "  $v = $value"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo
+            echo "Not set, as repository variables:$missing"
+            echo "Settings -> Secrets and variables -> Actions -> Variables."
+            echo "They are not secrets: Vite writes every one of them into the bundle, where"
+            echo "anyone can read them. They are variables so they can be changed without a"
+            echo "commit, not to keep them hidden."
+            exit 1
+          fi
+
       # Vite writes this into the bundle, so it is a build-time decision, not a runtime one. It
       # points at the Cloudflare Tunnel hostname rather than at the box, because the box is
       # created and destroyed every session and its address changes with it.
